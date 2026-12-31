@@ -1,0 +1,21 @@
+# Shared observability stack
+services:
+  otel-lgtm:
+    profiles:
+      - observability
+      - dev
+      - prod
+      - tenants
+      - prod-split
+    image: ${OTEL_LGTM_IMAGE}
+    container_name: otel-lgtm
+    hostname: otel-lgtm
+    restart: always
+    ports:
+      - 3100:3100 # Expose loki api port
+      - 4317:4317 # OTLP gRPC receiver
+      - 4318:4318 # OTLP http receiver
+      - 3000:3000 # Grafana ui port
+      - 9090:9090 # Prometheus ui/api
+    volumes:
+      - ./data/observability/prometheus.yaml:/otel-lgtm/prometheus.yaml:ro

@@ -1,0 +1,36 @@
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "24 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    # CodeQL only runs on the public otpki projection. On otpki-ee this job
+    # skips instantly — the workflow file is shared verbatim by projection.
+    if: github.repository == 'otpki/otpki'
+    permissions:
+      contents: read
+      security-events: write
+    uses: otpki/.github/.github/workflows/reusable-codeql.yml@v1
+    with:
+      # On otpki the module graph is fully public, so Go gets a real build.
+      languages: |
+        [
+          {"language":"actions","build-mode":"none"},
+          {"language":"go","build-mode":"manual"},
+          {"language":"javascript-typescript","build-mode":"none"}
+        ]
+      build-commands: go build ./...

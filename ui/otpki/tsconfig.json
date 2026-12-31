@@ -1,0 +1,15 @@
+{
+	"extends": "$app/tsconfig",
+	"compilerOptions": {
+		"rewriteRelativeImportExtensions": true,
+		"sourceMap": true,
+		"strict": true,
+		"paths": {
+			"#lib": ["./src/lib/index.ts"],
+			"#lib/*": ["./src/lib/*"],
+			"#gen/*": ["./src/lib/gen/*"],
+			"#proto/*": ["./src/lib/gen/public/*"]
+		}
+	},
+	"include": ["src", "vite.config.ts", "playwright.config.ts"]
+}

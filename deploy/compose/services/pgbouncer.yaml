@@ -1,0 +1,39 @@
+services:
+  pgbouncer:
+    profiles: [dev, ci, pgbouncer]
+    image: ${PGBOUNCER_IMAGE}
+    restart: unless-stopped
+    ports:
+      - "${PGBOUNCER_PORT}:5432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: "*"
+      DB_USER: ${POSTGRES_USER}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      AUTH_TYPE: scram-sha-256
+      AUTH_DBNAME: ${POSTGRES_DB}
+      ADMIN_USERS: ${POSTGRES_USER}
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: "4096"
+      # CA issuance can hold a transaction while fetching keys through another connection.
+      DEFAULT_POOL_SIZE: "32"
+      MAX_DB_CONNECTIONS: "64"
+      MAX_USER_CONNECTIONS: "300"
+      MIN_POOL_SIZE: "0"
+      SERVER_IDLE_TIMEOUT: "1"
+      MAX_PREPARED_STATEMENTS: "200"
+      LOG_CONNECTIONS: "0"
+      LOG_DISCONNECTIONS: "0"
+    ulimits:
+      nofile:
+        soft: 8192
+        hard: 8192
+    healthcheck:
+      test: [CMD-SHELL, 'PGPASSWORD="$$DB_PASSWORD" psql -h 127.0.0.1 -U "$$DB_USER" -d pgbouncer -c "SHOW VERSION" >/dev/null']
+      interval: 1s
+      timeout: 3s
+      retries: 30

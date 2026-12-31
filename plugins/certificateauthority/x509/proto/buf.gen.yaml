@@ -1,0 +1,46 @@
+version: v2
+clean: true
+
+managed:
+  enabled: true
+  disable:
+    - file_option: go_package
+      module: buf.build/googleapis/googleapis
+    - file_option: go_package
+      module: buf.build/bufbuild/protovalidate
+  override:
+    - file_option: go_package
+      module: buf.build/omnitrust/pgprotopaginate
+      value: buf.build/gen/go/omnitrust/pgprotopaginate/protocolbuffers/go/otpki/pgprotopaginate/v1
+    - file_option: go_package_prefix
+      value: github.com/otpki/otpki/gen
+      path: otpki/common
+    - file_option: go_package_prefix
+      value: github.com/otpki/otpki/gen
+      path: otpki/public
+    - file_option: go_package_prefix
+      value: github.com/otpki/otpki/gen
+      path: otpki/private
+    - file_option: go_package_prefix
+      value: github.com/otpki/otpki/plugins/certificateauthority/x509/gen
+      path: otpki/public/plugin/certificate_authority/x509
+
+plugins:
+  - local: protoc-gen-go
+    out: ../gen
+    opt: paths=source_relative
+
+  - local: protoc-gen-es
+    out: ../frontend/src/lib/gen
+    include_imports: true
+    opt:
+      - target=ts+dts+js
+      - import_extension=js
+      - json_types=true
+      - valid_types=protovalidate_required
+
+  - local: protoc-gen-connect-openapi
+    out: ../frontend/src/lib/gen/specs
+
+inputs:
+  - directory: .

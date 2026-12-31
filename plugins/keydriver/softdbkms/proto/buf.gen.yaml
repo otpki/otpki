@@ -1,0 +1,48 @@
+version: v2
+clean: true
+
+managed:
+  enabled: true
+  disable:
+    - file_option: go_package
+      module: buf.build/googleapis/googleapis
+    - file_option: go_package
+      module: buf.build/bufbuild/protovalidate
+  override:
+    - file_option: go_package
+      module: buf.build/omnitrust/pgprotopaginate
+      value: buf.build/gen/go/omnitrust/pgprotopaginate/protocolbuffers/go/otpki/pgprotopaginate/v1
+    # Shared OTPKI protos keep the same Go import paths as core generation.
+    - file_option: go_package_prefix
+      value: github.com/otpki/otpki/gen
+      path: otpki/common
+    - file_option: go_package_prefix
+      value: github.com/otpki/otpki/gen
+      path: otpki/public
+    - file_option: go_package_prefix
+      value: github.com/otpki/otpki/gen
+      path: otpki/private
+    # The most-specific matching rule wins, so keep the plugin rule last.
+    - file_option: go_package_prefix
+      value: github.com/otpki/otpki/plugins/keydriver/softdbkms/gen
+      path: otpki/public/plugin/key_driver/softdbkms
+
+plugins:
+  - local: protoc-gen-go
+    out: ../gen
+    opt: paths=source_relative
+
+  - local: protoc-gen-es
+    out: ../frontend/src/lib/gen
+    include_imports: true
+    opt:
+      - target=ts+dts+js
+      - import_extension=js
+      - json_types=true
+      - valid_types=protovalidate_required
+
+  - local: protoc-gen-connect-openapi
+    out: ../frontend/src/lib/gen/specs
+
+inputs:
+  - directory: .

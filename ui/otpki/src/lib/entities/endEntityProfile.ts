@@ -1,0 +1,534 @@
+import type { DescMessage, DescMethodUnary, Message } from '@bufbuild/protobuf';
+
+import ValiditySelector from '#lib/components/form/ValiditySelector.svelte';
+import ProviderTabs from '#lib/components/pki/ProviderTabs.svelte';
+import { pluginRegistry } from '#lib/plugins/compiled';
+import type { QueryFieldConfig } from '#lib/types/components/form.svelte';
+import { endEntityProfileFormSchema } from '#lib/types/schemas/endEntityProfileSchema';
+import { conditions } from '#lib/utils/form-conditions';
+import { equalsFilter } from '#lib/utils/query-helpers';
+import { CertificateAuthoritySchema } from '#proto/otpki/common/core/certificate_authority/v1/certificate_authority_pb';
+import {
+	CertificateProfilePurpose,
+	CertificateProfileSchema
+} from '#proto/otpki/common/core/certificate_profile/v1/certificate_profile_pb';
+import { EndEntityProfileSchema } from '#proto/otpki/common/core/end_entity_profile/v1/end_entity_profile_pb';
+import { PublisherSchema } from '#proto/otpki/common/core/publisher/v1/publisher_pb';
+import { GetCertificateAuthorityListRequestSchema } from '#proto/otpki/public/issuance/certificate_authority/v1/certificate_authority_pb';
+import { getCertificateAuthorityList } from '#proto/otpki/public/issuance/certificate_authority/v1/certificate_authority-CertificateAuthorityService_connectquery';
+import { GetCertificateProfileListRequestSchema } from '#proto/otpki/public/issuance/certificate_profile/v1/certificate_profile_pb';
+import { getCertificateProfileList } from '#proto/otpki/public/issuance/certificate_profile/v1/certificate_profile-CertificateProfileService_connectquery';
+import {
+	CreateEndEntityProfileRequestSchema,
+	GetEndEntityProfileListRequestSchema,
+	UpdateEndEntityProfileRequestSchema
+} from '#proto/otpki/public/issuance/end_entity_profile/v1/end_entity_profile_pb';
+import {
+	createEndEntityProfile,
+	getEndEntityProfile,
+	getEndEntityProfileList,
+	updateEndEntityProfile
+} from '#proto/otpki/public/issuance/end_entity_profile/v1/end_entity_profile-EndEntityProfileService_connectquery';
+import { GetPublisherListRequestSchema } from '#proto/otpki/public/issuance/publisher/v1/publisher_pb';
+import { getPublisherList } from '#proto/otpki/public/issuance/publisher/v1/publisher-PublisherService_connectquery';
+import { resolve } from '$app/paths';
+
+import type { EntityDescriptor } from './types';
+import { advancedFieldMarkers, withAdvancedProviderOptions } from './types';
+
+// Niche providerConfig internals hidden in simple mode — name constraint
+// passthrough and custom extension opt-ins are rarely touched for a basic
+// enrollment profile.
+const providerAdvanced = {
+	groups: ['nameConstraints'],
+	fields: ['providerConfig.useCustomCertificateExts']
+};
+
+const createBaseQuery = (
+	method: DescMethodUnary,
+	requestSchema: DescMessage,
+	listItemSchema: DescMessage,
+	createUrl?: string,
+	itemName?: string
+): QueryFieldConfig => ({
+	method,
+	requestSchema,
+	listItemSchema,
+	valueField: 'id',
+	labelField: 'name',
+	displayFields: ['id', 'name', 'description'],
+	searchFields: ['id', 'name'],
+	pageSize: 10,
+	createUrl,
+	itemName
+});
+
+export const endEntityProfileEntity: EntityDescriptor = {
+	key: 'endEntityProfile',
+	entityName: 'End Entity Profile',
+	entityNameShort: 'Profile',
+	listRoute: '/profiles/endentities',
+	editRoute: (id) => resolve('/profiles/endentities/[id]/edit', { id }),
+
+	formFieldSchema: EndEntityProfileSchema,
+	zodSchema: () => endEntityProfileFormSchema,
+
+	createMethod: createEndEntityProfile,
+	createRequestSchema: CreateEndEntityProfileRequestSchema,
+	updateMethod: updateEndEntityProfile,
+	updateRequestSchema: UpdateEndEntityProfileRequestSchema,
+	getMethod: getEndEntityProfile,
+
+	dataExtractor: (res) => (res as { profile: Message }).profile,
+
+	invalidateQueries: {
+		create: ['GetEndEntityProfileList'],
+		update: ['GetEndEntityProfileList', 'GetEndEntityProfile']
+	},
+
+	createInitialValues: { providerId: 'x509' },
+
+	buildFieldOptions: ({ mode }) => {
+		const providerOptions =
+			pluginRegistry.certificateAuthorityProviders.options();
+		const mergedProfileOptions =
+			pluginRegistry.certificateAuthorityProviders.mergedEndEntityProfileOptions();
+		return {
+			exclude: [
+				'createdAt',
+				'updatedAt',
+				...(!pluginRegistry.publishers.hasPlugins()
+					? ['availablePublisherIds']
+					: [])
+			],
+			fieldGroups: [
+				{
+					id: 'basic',
+					label: 'Basic Settings',
+					description: 'Core end entity profile configuration',
+					fields: ['name', 'description', 'providerId'],
+					collapsible: false
+				},
+				{
+					id: 'provider',
+					label: 'Provider Configuration',
+					fields: ['providerConfig'],
+					collapsible: false
+				},
+				{
+					id: 'loginId',
+					label: 'Login ID Configuration',
+					description: 'Login ID generation and validation settings',
+					fields: [
+						'loginIdPrefix',
+						'loginIdSuffix',
+						'loginIdAutoGenerated',
+						'loginIdValidation',
+						'loginIdRegex'
+					],
+					collapsible: true,
+					defaultExpanded: true
+				},
+				{
+					id: 'password',
+					label: 'Password Configuration',
+					description: 'Password generation and requirements',
+					fields: [
+						'defaultPassword',
+						'passwordRequired',
+						'passwordAutoGenerated',
+						'passwordGenerationLength',
+						'passwordGenerationCharset',
+						'minimumPasswordStrength',
+						'storeCleartextPassword',
+						'passwordExpiration'
+					],
+					collapsible: true,
+					defaultExpanded: true
+				},
+				{
+					id: 'email',
+					label: 'Email Configuration',
+					description: 'Email settings and domain configuration',
+					fields: [
+						'useEmail',
+						'emailRequired',
+						'emailDomainModifiable',
+						'emailDomain'
+					],
+					collapsible: true,
+					defaultExpanded: false,
+					advanced: true
+				},
+				{
+					id: 'keyRecovery',
+					label: 'Key Recovery',
+					description:
+						'Server-side private key archival and recovery settings for end entities',
+					fields: [
+						'useKeyRecoverable',
+						'keyRecoverable',
+						'keyRecoverableRequired'
+					],
+					collapsible: true,
+					defaultExpanded: false,
+					advanced: true
+				},
+				{
+					id: 'profiles',
+					label: 'Certificate Profile & CA Selection',
+					description:
+						'Available certificate profiles and certificate authorities',
+					fields: [
+						'availableCertificateProfileIds',
+						'defaultCertificateProfileId',
+						'availableCertificateAuthorityIds',
+						'defaultCertificateAuthorityId',
+						'availablePublisherIds'
+					],
+					collapsible: true,
+					defaultExpanded: true
+				},
+				{
+					id: 'approval',
+					label: 'Enrollment',
+					description:
+						'Enrollment request limits and approval requirements for this profile',
+					fields: ['allowedRequests', 'allowRenewalBeforeExpirationDays'],
+					collapsible: true,
+					defaultExpanded: false,
+					advanced: true
+				},
+				{
+					id: 'validity',
+					label: 'Validity Period',
+					description: 'Certificate validity start and end time configuration',
+					fields: [
+						'useValidityStartTime',
+						'validityStartTimeModifiable',
+						'validityStartTimeOffset',
+						'validityStartDate',
+						'useValidityEndTime',
+						'validityEndTimeModifiable',
+						'validityEndTimeOffset',
+						'validityEndDate'
+					],
+					collapsible: true,
+					defaultExpanded: false,
+					advanced: true
+				}
+			],
+			labelMap: {
+				...mergedProfileOptions.labelMap,
+				providerId: 'Provider Type',
+				providerConfig: 'Provider Configuration',
+				loginIdAutoGenerated: 'Auto-generate Login ID',
+				loginIdValidation: 'Validate Login ID',
+				loginIdRegex: 'Login ID Validation Regex',
+				defaultPassword: 'Default Password',
+				passwordRequired: 'Password Required',
+				passwordAutoGenerated: 'Auto-generate Password',
+				passwordGenerationLength: 'Password Generation Length',
+				passwordGenerationCharset: 'Password Character Set',
+				minimumPasswordStrength: 'Minimum Password Strength',
+				storeCleartextPassword: 'Store Password for Symmetric Key Cryptography',
+				passwordExpiration: 'Password Expiration',
+				useEmail: 'Use Email',
+				emailRequired: 'Email Required',
+				emailDomainModifiable: 'Email Domain Modifiable',
+				emailDomain: 'Email Domain',
+				useKeyRecoverable: 'Use Key Recovery',
+				keyRecoverable: 'Key Recoverable',
+				keyRecoverableRequired: 'Key Recoverable Required',
+				availableCertificateProfileIds: 'Available Certificate Profiles',
+				defaultCertificateProfileId: 'Default Certificate Profile',
+				availableCertificateAuthorityIds: 'Available Certificate Authorities',
+				defaultCertificateAuthorityId: 'Default Certificate Authority',
+				availablePublisherIds: 'Available Publishers',
+				allowedRequests: 'Allowed Requests',
+				allowRenewalBeforeExpirationDays:
+					'Allow Renewal Before Expiration (Days)',
+				useValidityStartTime: 'Use Validity Start Time',
+				validityStartTimeModifiable: 'Validity Start Time Modifiable',
+				validityStartTimeOffset: 'Validity Start Time Offset',
+				validityStartDate: 'Validity Start Date',
+				useValidityEndTime: 'Use Validity End Time',
+				validityEndTimeModifiable: 'Validity End Time Modifiable',
+				validityEndTimeOffset: 'Validity End Time Offset',
+				validityEndDate: 'Validity'
+			},
+			fieldConfigs: {
+				...mergedProfileOptions.fieldConfigs,
+				...advancedFieldMarkers(
+					providerAdvanced.fields,
+					mergedProfileOptions.fieldConfigs
+				),
+				providerId: {
+					disabled: mode === 'update',
+					description: 'Provider type cannot be changed after creation.'
+				},
+				loginIdAutoGenerated: {
+					description: 'Automatically generate login IDs for end entities'
+				},
+				loginIdValidation: {
+					description: 'Enable regex validation for login IDs',
+					advanced: true
+				},
+				loginIdRegex: {
+					description: 'Regular expression pattern for login ID validation',
+					advanced: true
+				},
+				defaultPassword: {
+					type: 'secret' as const,
+					description:
+						'Default password for end entities when not auto-generated'
+				},
+				passwordRequired: {
+					description: 'Require a password for end entity enrollment'
+				},
+				passwordAutoGenerated: {
+					description: 'Automatically generate passwords for end entities'
+				},
+				passwordGenerationLength: {
+					description: 'Length of auto-generated passwords',
+					advanced: true
+				},
+				passwordGenerationCharset: {
+					description: 'Characters to use in auto-generated passwords',
+					advanced: true
+				},
+				minimumPasswordStrength: {
+					description: 'Minimum length of characters required for a password',
+					advanced: true
+				},
+				storeCleartextPassword: {
+					description:
+						'Save password in a reversible format so it can be used as a shared secret for protocols such as CMP HMAC',
+					advanced: true
+				},
+				passwordExpiration: {
+					description:
+						'Time after the last edit during which a new end entity may enroll before its password expires and its status is set to GENERATED. Set to 0 to disable.',
+					advanced: true
+				},
+				useEmail: {
+					description: 'Enable email configuration for end entities'
+				},
+				useKeyRecoverable: {
+					description:
+						'Allow end entities using this profile to have server-generated private keys archived for recovery'
+				},
+				keyRecoverable: {
+					description:
+						'Default key recoverable setting applied to new end entities'
+				},
+				keyRecoverableRequired: {
+					description:
+						'Force key recovery on all end entities using this profile'
+				},
+				emailRequired: {
+					description: 'Require an email address for end entities'
+				},
+				emailDomainModifiable: {
+					description: 'Allow modification of the email domain',
+					defaultValue: true
+				},
+				emailDomain: {
+					description: 'Default email domain for end entities'
+				},
+				availableCertificateProfileIds: {
+					description:
+						'Certificate profiles that can be used with this end entity profile'
+				},
+				defaultCertificateProfileId: {
+					description: 'Default certificate profile for end entities'
+				},
+				availableCertificateAuthorityIds: {
+					description:
+						'Certificate authorities that can issue certificates for this profile'
+				},
+				defaultCertificateAuthorityId: {
+					description: 'Default CA for issuing certificates'
+				},
+				availablePublisherIds: {
+					description:
+						'Publishers that may receive end entity notification events'
+				},
+				allowedRequests: {
+					defaultValue: 1,
+					description:
+						'Number of successful enrollment requests allowed before an end entity reaches GENERATED. A value of 0 is normalized by the backend to 1.'
+				},
+				allowRenewalBeforeExpirationDays: {
+					defaultValue: 0,
+					props: { min: 0 },
+					description:
+						'Number of days before certificate expiration during which an end entity already in GENERATED may renew without first being reset to NEW. Set to 0 to disable this behavior. When this path is used, the normal approval flow is bypassed and the request must issue immediately instead of entering a pending approval state.'
+				},
+				validityStartTimeModifiable: {
+					description: 'Allow modification of validity start time',
+					defaultValue: true
+				},
+				validityStartTimeOffset: {
+					description:
+						'Amount of time to offset the validity start time from current time upon certificate issuance. This is often used to prevent validity issues due to clock skew on client systems.'
+				},
+				validityStartDate: {
+					description: 'Fixed validity start date'
+				},
+				validityEndTimeModifiable: {
+					description: 'Allow modification of validity end time',
+					defaultValue: true
+				},
+				validityEndTimeOffset: {
+					description:
+						'Amount of time to offset the validity end time upon certificate issuance. This is often used to prevent validity issues due to clock skew on client systems.'
+				},
+				validityEndDate: {
+					description:
+						'Set a fixed validity end time, or mark the certificate as having no expiration.'
+				}
+			},
+			componentMap: {
+				providerId: {
+					component: ProviderTabs,
+					props: { options: providerOptions }
+				},
+				validityEndDate: {
+					component: ValiditySelector,
+					props: {
+						endDateField: 'validityEndDate',
+						noExpirationLabel: 'No Expiration'
+					}
+				}
+			},
+			queryFields: {
+				...mergedProfileOptions.queryFields,
+				availableCertificateProfileIds: {
+					...createBaseQuery(
+						getCertificateProfileList,
+						GetCertificateProfileListRequestSchema,
+						CertificateProfileSchema,
+						resolve('profiles/certificates/create'),
+						'Certificate Profile'
+					),
+					displayFields: ['id', 'name', 'description', 'purpose'],
+					filters: [
+						equalsFilter('purpose', CertificateProfilePurpose.END_ENTITY)
+					]
+				},
+				defaultCertificateProfileId: {
+					...createBaseQuery(
+						getCertificateProfileList,
+						GetCertificateProfileListRequestSchema,
+						CertificateProfileSchema,
+						resolve('profiles/certificates/create'),
+						'Certificate Profile'
+					),
+					displayFields: ['id', 'name', 'description', 'purpose'],
+					filters: [
+						equalsFilter('purpose', CertificateProfilePurpose.END_ENTITY)
+					]
+				},
+				availableCertificateAuthorityIds: createBaseQuery(
+					getCertificateAuthorityList,
+					GetCertificateAuthorityListRequestSchema,
+					CertificateAuthoritySchema,
+					resolve('certificate-authorities/create'),
+					'CA'
+				),
+				defaultCertificateAuthorityId: createBaseQuery(
+					getCertificateAuthorityList,
+					GetCertificateAuthorityListRequestSchema,
+					CertificateAuthoritySchema,
+					resolve('certificate-authorities/create'),
+					'CA'
+				),
+				availablePublisherIds: createBaseQuery(
+					getPublisherList,
+					GetPublisherListRequestSchema,
+					PublisherSchema,
+					resolve('publishing/publishers/create'),
+					'Publisher'
+				)
+			},
+			templateFields: mergedProfileOptions.templateFields,
+			conditionsMap: {
+				...mergedProfileOptions.conditionsMap,
+				loginIdValidation: conditions.hideWhen('loginIdAutoGenerated', true),
+				loginIdRegex: conditions.hideWhen('loginIdValidation', false),
+				defaultPassword: conditions.disableWhen('passwordAutoGenerated', true),
+				passwordRequired: conditions.disableWhen('passwordAutoGenerated', true),
+				passwordGenerationLength: conditions.all(
+					conditions.showWhen('passwordAutoGenerated', true),
+					conditions.requireWhen('passwordAutoGenerated', true)
+				),
+				passwordGenerationCharset: conditions.all(
+					conditions.showWhen('passwordAutoGenerated', true),
+					conditions.requireWhen('passwordAutoGenerated', true)
+				),
+				minimumPasswordStrength: conditions.hideWhen(
+					'passwordAutoGenerated',
+					true
+				),
+				emailRequired: conditions.showWhen('useEmail', true),
+				emailDomainModifiable: conditions.showWhen('useEmail', true),
+				keyRecoverable: conditions.showWhen('useKeyRecoverable', true),
+				keyRecoverableRequired: conditions.showWhen('useKeyRecoverable', true),
+				emailDomain: conditions.all(
+					conditions.showWhen('useEmail', true),
+					conditions.requireWhen('useEmail', true)
+				),
+				defaultCertificateProfileId: conditions.includeFrom(
+					'availableCertificateProfileIds'
+				),
+				availableCertificateAuthorityIds: conditions.includeFromForeign(
+					'availableCertificateProfileIds',
+					'allowedCertificateAuthorityIds',
+					{ allOnEmpty: true }
+				),
+				defaultCertificateAuthorityId: conditions.includeFrom(
+					'availableCertificateAuthorityIds'
+				),
+				validityStartTimeModifiable: conditions.showWhen(
+					'useValidityStartTime',
+					true
+				),
+				validityStartTimeOffset: conditions.all(
+					conditions.showWhen('useValidityStartTime', true),
+					conditions.linkDurationToDate('validityStartDate')
+				),
+				validityStartDate: conditions.showWhen('useValidityStartTime', true),
+				validityEndTimeModifiable: conditions.showWhen(
+					'useValidityEndTime',
+					true
+				),
+				validityEndTimeOffset: conditions.all(
+					conditions.showWhen('useValidityEndTime', true),
+					conditions.linkDurationToDate('validityEndDate')
+				),
+				validityEndDate: conditions.showWhen('useValidityEndTime', true)
+			},
+			anyFields: {
+				providerConfig: withAdvancedProviderOptions(
+					(formData: Record<string, unknown>) =>
+						pluginRegistry.certificateAuthorityProviders.endEntityProfileConfigSchemas(
+							formData.providerId
+						),
+					providerAdvanced
+				)
+			}
+		};
+	},
+
+	list: {
+		method: getEndEntityProfileList,
+		requestSchema: GetEndEntityProfileListRequestSchema,
+		listItemSchema: EndEntityProfileSchema,
+		valueField: 'id',
+		labelField: 'name',
+		descriptionField: 'description'
+	},
+
+	resultId: (data) => (data as { id?: string }).id
+};

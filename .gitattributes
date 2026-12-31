@@ -1,0 +1,10 @@
+# Generated auth code.
+**/authwrap.gen.go linguist-generated
+**/authmap.gen.go linguist-generated
+
+# Generated database code and migrations.
+internal/**/database/db/** linguist-generated
+internal/**/database/migrations/** linguist-generated
+
+# Built UI package output.
+ui/otpki/dist/** linguist-generated

@@ -1,0 +1,9 @@
+name: awskms
+
+go: {}
+
+frontend:
+  entry: ./ui/index.ts
+  lib: ./ui
+
+proto: {}

@@ -1,0 +1,58 @@
+name: ${COMPOSE_PROJECT_NAME:-otpki}
+
+include:
+  # shared infrastructure services
+  - path: ./services/postgres.yaml
+    project_directory: .
+    env_file: ./.env
+  - path: ./services/pgbouncer.yaml
+    project_directory: .
+    env_file: ./.env
+  - path: ./services/keycloak.yaml
+    project_directory: .
+    env_file: ./.env
+  - path: ./services/traefik.yaml
+    project_directory: .
+    env_file: ./.env
+  - path: ./services/observability.yaml
+    project_directory: .
+    env_file: ./.env
+  - path: ./services/valkey.yaml
+    project_directory: .
+    env_file: ./.env
+  - path: ./services/pulsar.yaml
+    project_directory: .
+    env_file: ./.env
+  - path: ./services/nats.yaml
+    project_directory: .
+    env_file: ./.env
+  - path: ./services/devtools.yaml
+    project_directory: .
+    env_file: ./.env
+
+  # Tenant provisioning modules.
+  - path: ./provision/certs.yaml
+    project_directory: .
+    env_file: ./.env
+  - path: ./provision/tenant-db.yaml
+    project_directory: .
+    env_file: ./.env
+  - path: ./services/tenants.generated.yaml
+    project_directory: .
+    env_file: ./.env
+  - path: ./services/single-tenant.yaml
+    project_directory: .
+    env_file: ./.env
+  - path: ./services/single-tenant-split.yaml
+    project_directory: .
+    env_file: ./.env
+
+
+# shared compose resources used by all services
+services: {}
+configs:
+  keycloak-realm:
+    file: ./data/keycloak/realm.json
+volumes:
+  postgres-data:
+    name: postgres-data

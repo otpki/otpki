@@ -1,0 +1,22 @@
+plugins: plugins
+
+go-out: gen/plugins/plugins.gen.go
+go-package: plugins
+go-registry-import: github.com/otpki/otpki/pkg/sdk/plugin
+go-registry-type: Registry
+go-function: RegisterAll
+
+ts-out: ui/otpki/src/lib/gen/plugins.gen.ts
+ts-registry-import: #lib/plugins/registry
+ts-registry-type: PluginRegistry
+ts-function: registerAllPlugins
+
+routes-out: ui/otpki/src/routes/(plugins)
+lib-out: ui/otpki/src/lib/gen/plugin-libs
+lib-import: #lib/gen/plugin-libs
+frontend-mode: auto
+
+proto: false
+proto-workspace: proto/buf.yaml
+buf: buf
+proto-parallelism: 3

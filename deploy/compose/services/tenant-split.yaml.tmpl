@@ -1,0 +1,473 @@
+  # Tenant @@TENANT_SLUG@@ — split services (IS / ES / VS in separate containers).
+  #
+  # Topology:
+  #   - IS owns the Postgres database. ES/VS get no OTPKI_BACKENDS_POSTGRES_URL
+  #     at all, and MIN_CONNS=0 keeps the lazy pool from ever dialing a socket.
+  #   - NATS is the shared RPC broker (pubsub nats_core). The subject prefix MUST
+  #     be identical on all three services — RPC subjects are derived from it.
+  #   - Each service gets its own JetStream stream as its state-store "area"
+  #     (disjoint subject prefixes), so sessions, caches, and anchors never overlap.
+  #   - Traefik: <host>/is|es|vs (prefix stripped) and is./es./vs.<host>.
+  #     The bare <host> has no catch-all — only /is|/es|/vs, API package
+  #     prefixes, and the per-service hostnames resolve.
+  #     The ES UI is best viewed at es.<host> — the SPA fetches /ui/config.json
+  #     absolute, so the manifest must be served by the node being inspected.
+  @@GENERATE_SERVICE@@:
+    profiles: @@PROFILES@@
+    container_name: "@@GENERATE_SERVICE@@"
+    hostname: "@@GENERATE_SERVICE@@"
+    image: @@IMAGE@@
+    restart: "no"
+    user: "0:0" # need root to write to migration dir
+    volumes:
+      - @@MIGRATIONS_VOLUME@@:/app/migrations
+    environment:
+      OTPKI_MIGRATIONS_EXPORT: true
+      OTPKI_MIGRATIONS_DIR: /app/migrations
+
+  @@ATLAS_SERVICE@@:
+    profiles: @@PROFILES@@
+    container_name: "@@ATLAS_SERVICE@@"
+    hostname: "@@ATLAS_SERVICE@@"
+    image: arigaio/atlas:latest-alpine
+    restart: "no"
+    environment:
+      ATLAS_DB_URL: @@DATABASE_URL@@
+      ATLAS_WAIT_TIMEOUT: @@ATLAS_TIMEOUT@@
+    depends_on:
+      tenant-db-provisioner:
+        condition: service_completed_successfully
+      @@GENERATE_SERVICE@@:
+        condition: service_completed_successfully
+    volumes:
+      - @@MIGRATIONS_VOLUME@@:/migrations:ro
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        set -eu
+        echo "Waiting for database..."
+        wait_timeout="$${ATLAS_WAIT_TIMEOUT:-120}"
+        deadline=$$(($$(date +%s) + wait_timeout))
+        until atlas schema inspect --url "$$ATLAS_DB_URL" >/dev/null 2>&1; do
+          if [ "$$(date +%s)" -ge "$$deadline" ]; then
+            echo "Timed out waiting for database after $${wait_timeout}s" >&2
+            exit 1
+          fi
+          sleep 2
+        done
+        echo "Waiting for generated migrations..."
+        test -d /migrations
+        found_any=false
+        for dir in /migrations/*; do
+          if [ -d "$$dir" ]; then
+            found_any=true
+            schema="$$(basename "$$dir")"
+            if ! find "$$dir" -mindepth 1 -maxdepth 1 -type f | grep -q .; then
+              echo "Skipping empty migration dir: $$schema"
+              continue
+            fi
+            case "$$ATLAS_DB_URL" in
+              *\?*) url="$${ATLAS_DB_URL}&search_path=$$schema" ;;
+              *) url="$${ATLAS_DB_URL}?search_path=$$schema" ;;
+            esac
+            echo "Applying migrations in $$dir using schema $$schema"
+            atlas migrate apply --dir "file://$$dir" --url "$$url" --revisions-schema "$$schema"
+          fi
+        done
+        if [ "$$found_any" = false ]; then
+          echo "No migration directories found, nothing to apply."
+        fi
+
+  # ============================== Issuance ==============================
+  @@TENANT_SLUG@@-is:
+    profiles: @@PROFILES@@
+    container_name: "@@TENANT_SLUG@@-is"
+    hostname: "@@TENANT_SLUG@@-is"
+    restart: always
+    image: @@IMAGE@@
+    expose:
+      - "15580"
+    ports:
+      # direct localhost access for debugging (bypasses traefik)
+      - "127.0.0.1:@@IS_PORT@@:15580"
+    env_file:
+      - ./.env
+    environment:
+      OTPKI_OUTBOUND_TLS_VERIFY: ${OTPKI_OUTBOUND_TLS_VERIFY:-false}
+      OTPKI_OUTBOUND_TLS_CA: ${OTPKI_OUTBOUND_TLS_CA:-}
+      OTPKI_APP_ISSUANCE_SERVICE: "true"
+      OTPKI_APP_ENROLLMENT_SERVICE: "false"
+      OTPKI_APP_VALIDATION_SERVICE: "false"
+      OTPKI_APP_KEYSPACE_ENV: @@KEYSPACE_ENV@@
+      OTPKI_APP_KEYSPACE_TENANT_ID: @@KEYSPACE_TENANT_ID@@
+      OTPKI_BACKENDS_POSTGRES_URL: @@DATABASE_URL@@
+      OTPKI_BACKENDS_NATS_URL: @@NATS_URL@@
+      OTPKI_PUBSUB_ENABLED: "true"
+      OTPKI_PUBSUB_BACKEND: "nats_core"
+      OTPKI_PUBSUB_NATS_CORE_SUBJECT_PREFIX: @@PUBSUB_SUBJECT_PREFIX@@
+      OTPKI_PUBSUB_NATS_CORE_QUEUE_PREFIX: @@PUBSUB_QUEUE_PREFIX@@
+      OTPKI_STATESTORE_ENABLED: "true"
+      OTPKI_STATESTORE_BACKENDS: "nats_jetstream"
+      OTPKI_STATESTORE_NATS_JETSTREAM_STREAM_NAME: "@@STATE_STREAM_PREFIX@@IS"
+      OTPKI_STATESTORE_NATS_JETSTREAM_SUBJECT_PREFIX: "state.@@TENANT_SLUG@@.is"
+      OTPKI_AUTH_ENABLED: @@AUTH_ENABLED@@
+      OTPKI_AUTH_DEFAULT_PROVIDER_ISSUER_URL: @@ISSUER_URL@@
+      OTPKI_AUTH_DEFAULT_PROVIDER_REDIRECT_URL: @@REDIRECT_URL@@
+      OTPKI_AUTH_DEFAULT_PROVIDER_POST_LOGOUT_URL: @@POST_LOGOUT_URL@@
+      OTPKI_AUTH_DEFAULT_PROVIDER_CLIENT_ID: @@CLIENT_ID@@
+      OTPKI_AUTH_DEFAULT_PROVIDER_CLIENT_SECRET: @@CLIENT_SECRET@@
+      OTPKI_AUTH_CLIENT_CERTIFICATE_HEADER: @@CLIENT_CERT_HEADER@@
+      OTPKI_OTEL_COLLECTOR_ADDRESS: @@OTEL_COLLECTOR@@
+      OTPKI_OTEL_SERVICE_NAME: "@@OTEL_SERVICE_NAME_BASE@@-is"
+    depends_on:
+      nats:
+        condition: service_healthy
+      @@ATLAS_SERVICE@@:
+        condition: service_completed_successfully
+    labels:
+      - "traefik.enable=true"
+      # dedicated hostname: is.<tenant-host>
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-http.rule=Host(`is.@@HOST@@`)"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-http.entrypoints=web"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-http.service=@@TENANT_SLUG@@-is"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-http.middlewares=@@TENANT_SLUG@@-is-strip-clientcert"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is.rule=Host(`is.@@HOST@@`)"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is.entrypoints=websecure"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is.tls.certresolver=@@CERT_RESOLVER@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is.tls.domains[0].main=@@HOST@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is.tls.domains[0].sans=@@SPLIT_SANS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is.tls.options=@@TLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is.service=@@TENANT_SLUG@@-is"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is.middlewares=@@TENANT_SLUG@@-is-strip-clientcert"
+@@IF_MTLS@@
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-mtls.rule=Host(`is.@@HOST@@`)"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-mtls.entrypoints=webmtls"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-mtls.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-mtls.tls.certresolver=@@CERT_RESOLVER@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-mtls.tls.domains[0].main=@@HOST@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-mtls.tls.domains[0].sans=@@SPLIT_SANS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-mtls.tls.options=@@MTLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-mtls.service=@@TENANT_SLUG@@-is"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-mtls.middlewares=@@TENANT_SLUG@@-is-strip-clientcert,@@TENANT_SLUG@@-is-pass-clientcert"
+@@END_IF_MTLS@@
+      # bare tenant host fallback -> IS. Traefik priority is rule length, so
+      # the /is|/es|/vs prefix and API routers still win for their paths.
+      - "traefik.http.routers.@@TENANT_SLUG@@-default-http.rule=Host(`@@HOST@@`)"
+      - "traefik.http.routers.@@TENANT_SLUG@@-default-http.entrypoints=web"
+      - "traefik.http.routers.@@TENANT_SLUG@@-default-http.service=@@TENANT_SLUG@@-is"
+      - "traefik.http.routers.@@TENANT_SLUG@@-default-http.middlewares=@@TENANT_SLUG@@-is-strip-clientcert"
+      - "traefik.http.routers.@@TENANT_SLUG@@-default.rule=Host(`@@HOST@@`)"
+      - "traefik.http.routers.@@TENANT_SLUG@@-default.entrypoints=websecure"
+      - "traefik.http.routers.@@TENANT_SLUG@@-default.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-default.tls.certresolver=@@CERT_RESOLVER@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-default.tls.domains[0].main=@@HOST@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-default.tls.domains[0].sans=@@SPLIT_SANS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-default.tls.options=@@TLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-default.service=@@TENANT_SLUG@@-is"
+      - "traefik.http.routers.@@TENANT_SLUG@@-default.middlewares=@@TENANT_SLUG@@-is-strip-clientcert"
+@@IF_MTLS@@
+      - "traefik.http.routers.@@TENANT_SLUG@@-default-mtls.rule=Host(`@@HOST@@`)"
+      - "traefik.http.routers.@@TENANT_SLUG@@-default-mtls.entrypoints=webmtls"
+      - "traefik.http.routers.@@TENANT_SLUG@@-default-mtls.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-default-mtls.tls.certresolver=@@CERT_RESOLVER@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-default-mtls.tls.domains[0].main=@@HOST@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-default-mtls.tls.domains[0].sans=@@SPLIT_SANS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-default-mtls.tls.options=@@MTLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-default-mtls.service=@@TENANT_SLUG@@-is"
+      - "traefik.http.routers.@@TENANT_SLUG@@-default-mtls.middlewares=@@TENANT_SLUG@@-is-strip-clientcert,@@TENANT_SLUG@@-is-pass-clientcert"
+@@END_IF_MTLS@@
+      # path prefix: <tenant-host>/is -> strip -> IS
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix-http.rule=Host(`@@HOST@@`) && (Path(`/is`) || PathPrefix(`/is/`))"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix-http.entrypoints=web"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix-http.service=@@TENANT_SLUG@@-is"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix-http.middlewares=@@TENANT_SLUG@@-is-strip-prefix,@@TENANT_SLUG@@-is-strip-clientcert,@@TENANT_SLUG@@-is-forwarded-prefix"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix.rule=Host(`@@HOST@@`) && (Path(`/is`) || PathPrefix(`/is/`))"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix.entrypoints=websecure"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix.tls.certresolver=@@CERT_RESOLVER@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix.tls.domains[0].main=@@TLS_DOMAIN_MAIN@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix.tls.domains[0].sans=@@TLS_DOMAIN_SANS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix.tls.options=@@TLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix.service=@@TENANT_SLUG@@-is"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix.middlewares=@@TENANT_SLUG@@-is-strip-prefix,@@TENANT_SLUG@@-is-strip-clientcert,@@TENANT_SLUG@@-is-forwarded-prefix"
+@@IF_MTLS@@
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix-mtls.rule=Host(`@@HOST@@`) && (Path(`/is`) || PathPrefix(`/is/`))"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix-mtls.entrypoints=webmtls"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix-mtls.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix-mtls.tls.certresolver=@@CERT_RESOLVER@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix-mtls.tls.domains[0].main=@@TLS_DOMAIN_MAIN@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix-mtls.tls.domains[0].sans=@@TLS_DOMAIN_SANS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix-mtls.tls.options=@@MTLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix-mtls.service=@@TENANT_SLUG@@-is"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-prefix-mtls.middlewares=@@TENANT_SLUG@@-is-strip-prefix,@@TENANT_SLUG@@-is-strip-clientcert,@@TENANT_SLUG@@-is-pass-clientcert,@@TENANT_SLUG@@-is-forwarded-prefix"
+@@END_IF_MTLS@@
+      # issuance/importer APIs on the tenant host
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-api.rule=Host(`@@HOST@@`) && (PathPrefix(`/otpki.public.issuance.`) || PathPrefix(`/otpki.public.importer.`))"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-api.entrypoints=websecure"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-api.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-api.tls.options=@@TLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-api.service=@@TENANT_SLUG@@-is"
+      - "traefik.http.routers.@@TENANT_SLUG@@-is-api.middlewares=@@TENANT_SLUG@@-is-strip-clientcert"
+      # shared service + middlewares
+      - "traefik.http.services.@@TENANT_SLUG@@-is.loadbalancer.server.port=15580"
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-is-strip-prefix.stripprefix.prefixes=/is"
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-is-strip-clientcert.headers.customrequestheaders.X-Forwarded-Tls-Client-Cert="
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-is-strip-clientcert.headers.customrequestheaders.X-Forwarded-Tls-Client-Cert-Info="
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-is-strip-clientcert.headers.customrequestheaders.X-Forwarded-Prefix="
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-is-forwarded-prefix.headers.customrequestheaders.X-Forwarded-Prefix=/is"
+@@IF_MTLS@@
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-is-pass-clientcert.passtlsclientcert.pem=true"
+@@END_IF_MTLS@@
+
+  # ============================== Enrollment ==============================
+  @@TENANT_SLUG@@-es:
+    profiles: @@PROFILES@@
+    container_name: "@@TENANT_SLUG@@-es"
+    hostname: "@@TENANT_SLUG@@-es"
+    restart: always
+    image: @@IMAGE@@
+    expose:
+      - "15580"
+    ports:
+      - "127.0.0.1:@@ES_PORT@@:15580"
+    env_file:
+      - ./.env
+    environment:
+      OTPKI_OUTBOUND_TLS_VERIFY: ${OTPKI_OUTBOUND_TLS_VERIFY:-false}
+      OTPKI_OUTBOUND_TLS_CA: ${OTPKI_OUTBOUND_TLS_CA:-}
+      OTPKI_APP_ISSUANCE_SERVICE: "false"
+      OTPKI_APP_ENROLLMENT_SERVICE: "true"
+      OTPKI_APP_VALIDATION_SERVICE: "false"
+      OTPKI_APP_KEYSPACE_ENV: @@KEYSPACE_ENV@@
+      OTPKI_APP_KEYSPACE_TENANT_ID: @@KEYSPACE_TENANT_ID@@
+      # no OTPKI_BACKENDS_POSTGRES_* — ES reaches IS-owned data over RPC only.
+      # MIN_CONNS=0 keeps the lazily-constructed pool from dialing anything.
+      OTPKI_BACKENDS_POSTGRES_MIN_CONNS: "0"
+      OTPKI_BACKENDS_NATS_URL: @@NATS_URL@@
+      OTPKI_PUBSUB_ENABLED: "true"
+      OTPKI_PUBSUB_BACKEND: "nats_core"
+      OTPKI_PUBSUB_NATS_CORE_SUBJECT_PREFIX: @@PUBSUB_SUBJECT_PREFIX@@
+      OTPKI_PUBSUB_NATS_CORE_QUEUE_PREFIX: @@PUBSUB_QUEUE_PREFIX@@
+      OTPKI_STATESTORE_ENABLED: "true"
+      OTPKI_STATESTORE_BACKENDS: "nats_jetstream"
+      OTPKI_STATESTORE_NATS_JETSTREAM_STREAM_NAME: "@@STATE_STREAM_PREFIX@@ES"
+      OTPKI_STATESTORE_NATS_JETSTREAM_SUBJECT_PREFIX: "state.@@TENANT_SLUG@@.es"
+      OTPKI_AUTH_ENABLED: @@AUTH_ENABLED@@
+      OTPKI_AUTH_DEFAULT_PROVIDER_ISSUER_URL: @@ISSUER_URL@@
+      OTPKI_AUTH_DEFAULT_PROVIDER_REDIRECT_URL: @@ES_REDIRECT_URL@@
+      OTPKI_AUTH_DEFAULT_PROVIDER_POST_LOGOUT_URL: @@ES_POST_LOGOUT_URL@@
+      OTPKI_AUTH_DEFAULT_PROVIDER_CLIENT_ID: @@CLIENT_ID@@
+      OTPKI_AUTH_DEFAULT_PROVIDER_CLIENT_SECRET: @@CLIENT_SECRET@@
+      OTPKI_AUTH_CLIENT_CERTIFICATE_HEADER: @@CLIENT_CERT_HEADER@@
+      OTPKI_OTEL_COLLECTOR_ADDRESS: @@OTEL_COLLECTOR@@
+      OTPKI_OTEL_SERVICE_NAME: "@@OTEL_SERVICE_NAME_BASE@@-es"
+    depends_on:
+      nats:
+        condition: service_healthy
+      @@TENANT_SLUG@@-is:
+        condition: service_started
+    labels:
+      - "traefik.enable=true"
+      # dedicated hostname: es.<tenant-host> — canonical ES UI entrypoint (the
+      # runtime config.json manifest resolves against this node, so the reduced
+      # ES-only UI renders correctly here).
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-http.rule=Host(`es.@@HOST@@`)"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-http.entrypoints=web"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-http.service=@@TENANT_SLUG@@-es"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-http.middlewares=@@TENANT_SLUG@@-es-strip-clientcert"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es.rule=Host(`es.@@HOST@@`)"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es.entrypoints=websecure"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es.tls.certresolver=@@CERT_RESOLVER@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es.tls.domains[0].main=@@HOST@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es.tls.domains[0].sans=@@SPLIT_SANS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es.tls.options=@@TLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es.service=@@TENANT_SLUG@@-es"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es.middlewares=@@TENANT_SLUG@@-es-strip-clientcert"
+@@IF_MTLS@@
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-mtls.rule=Host(`es.@@HOST@@`)"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-mtls.entrypoints=webmtls"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-mtls.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-mtls.tls.certresolver=@@CERT_RESOLVER@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-mtls.tls.domains[0].main=@@HOST@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-mtls.tls.domains[0].sans=@@SPLIT_SANS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-mtls.tls.options=@@MTLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-mtls.service=@@TENANT_SLUG@@-es"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-mtls.middlewares=@@TENANT_SLUG@@-es-strip-clientcert,@@TENANT_SLUG@@-es-pass-clientcert"
+@@END_IF_MTLS@@
+      # path prefix: <tenant-host>/es -> strip -> ES
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix-http.rule=Host(`@@HOST@@`) && (Path(`/es`) || PathPrefix(`/es/`))"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix-http.entrypoints=web"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix-http.service=@@TENANT_SLUG@@-es"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix-http.middlewares=@@TENANT_SLUG@@-es-strip-prefix,@@TENANT_SLUG@@-es-strip-clientcert,@@TENANT_SLUG@@-es-forwarded-prefix"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix.rule=Host(`@@HOST@@`) && (Path(`/es`) || PathPrefix(`/es/`))"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix.entrypoints=websecure"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix.tls.certresolver=@@CERT_RESOLVER@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix.tls.domains[0].main=@@TLS_DOMAIN_MAIN@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix.tls.domains[0].sans=@@TLS_DOMAIN_SANS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix.tls.options=@@TLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix.service=@@TENANT_SLUG@@-es"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix.middlewares=@@TENANT_SLUG@@-es-strip-prefix,@@TENANT_SLUG@@-es-strip-clientcert,@@TENANT_SLUG@@-es-forwarded-prefix"
+@@IF_MTLS@@
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix-mtls.rule=Host(`@@HOST@@`) && (Path(`/es`) || PathPrefix(`/es/`))"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix-mtls.entrypoints=webmtls"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix-mtls.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix-mtls.tls.certresolver=@@CERT_RESOLVER@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix-mtls.tls.domains[0].main=@@TLS_DOMAIN_MAIN@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix-mtls.tls.domains[0].sans=@@TLS_DOMAIN_SANS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix-mtls.tls.options=@@MTLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix-mtls.service=@@TENANT_SLUG@@-es"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-prefix-mtls.middlewares=@@TENANT_SLUG@@-es-strip-prefix,@@TENANT_SLUG@@-es-strip-clientcert,@@TENANT_SLUG@@-es-pass-clientcert,@@TENANT_SLUG@@-es-forwarded-prefix"
+@@END_IF_MTLS@@
+      # enrollment APIs + protocol endpoints on the tenant host
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-api.rule=Host(`@@HOST@@`) && (PathPrefix(`/otpki.public.enrollment.`) || PathPrefix(`/v1/acme`) || PathPrefix(`/.well-known/brski`) || PathPrefix(`/.well-known/est`) || PathPrefix(`/.well-known/cmp`) || PathPrefix(`/scep.v1.`) || PathPrefix(`/msae.v1.`) || PathPrefix(`/acme.v1.`) || PathPrefix(`/est.v1.`) || PathPrefix(`/cmp.v1.`))"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-api.entrypoints=websecure"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-api.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-api.tls.options=@@TLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-api.service=@@TENANT_SLUG@@-es"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-api.middlewares=@@TENANT_SLUG@@-es-strip-clientcert"
+@@IF_MTLS@@
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-api-mtls.rule=Host(`@@HOST@@`) && (PathPrefix(`/otpki.public.enrollment.`) || PathPrefix(`/v1/acme`) || PathPrefix(`/.well-known/brski`) || PathPrefix(`/.well-known/est`) || PathPrefix(`/.well-known/cmp`) || PathPrefix(`/scep.v1.`) || PathPrefix(`/msae.v1.`) || PathPrefix(`/acme.v1.`) || PathPrefix(`/est.v1.`) || PathPrefix(`/cmp.v1.`))"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-api-mtls.entrypoints=webmtls"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-api-mtls.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-api-mtls.tls.options=@@MTLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-api-mtls.service=@@TENANT_SLUG@@-es"
+      - "traefik.http.routers.@@TENANT_SLUG@@-es-api-mtls.middlewares=@@TENANT_SLUG@@-es-strip-clientcert,@@TENANT_SLUG@@-es-pass-clientcert"
+@@END_IF_MTLS@@
+      # shared service + middlewares
+      - "traefik.http.services.@@TENANT_SLUG@@-es.loadbalancer.server.port=15580"
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-es-strip-prefix.stripprefix.prefixes=/es"
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-es-strip-clientcert.headers.customrequestheaders.X-Forwarded-Tls-Client-Cert="
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-es-strip-clientcert.headers.customrequestheaders.X-Forwarded-Tls-Client-Cert-Info="
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-es-strip-clientcert.headers.customrequestheaders.X-Forwarded-Prefix="
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-es-forwarded-prefix.headers.customrequestheaders.X-Forwarded-Prefix=/es"
+@@IF_MTLS@@
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-es-pass-clientcert.passtlsclientcert.pem=true"
+@@END_IF_MTLS@@
+
+  # ============================== Validation ==============================
+  @@TENANT_SLUG@@-vs:
+    profiles: @@PROFILES@@
+    container_name: "@@TENANT_SLUG@@-vs"
+    hostname: "@@TENANT_SLUG@@-vs"
+    restart: always
+    image: @@IMAGE@@
+    expose:
+      - "15580"
+    ports:
+      - "127.0.0.1:@@VS_PORT@@:15580"
+    env_file:
+      - ./.env
+    environment:
+      OTPKI_OUTBOUND_TLS_VERIFY: ${OTPKI_OUTBOUND_TLS_VERIFY:-false}
+      OTPKI_OUTBOUND_TLS_CA: ${OTPKI_OUTBOUND_TLS_CA:-}
+      OTPKI_APP_ISSUANCE_SERVICE: "false"
+      OTPKI_APP_ENROLLMENT_SERVICE: "false"
+      OTPKI_APP_VALIDATION_SERVICE: "true"
+      OTPKI_APP_KEYSPACE_ENV: @@KEYSPACE_ENV@@
+      OTPKI_APP_KEYSPACE_TENANT_ID: @@KEYSPACE_TENANT_ID@@
+      # no OTPKI_BACKENDS_POSTGRES_* — VS reaches IS-owned data over RPC only.
+      OTPKI_BACKENDS_POSTGRES_MIN_CONNS: "0"
+      OTPKI_BACKENDS_NATS_URL: @@NATS_URL@@
+      OTPKI_PUBSUB_ENABLED: "true"
+      OTPKI_PUBSUB_BACKEND: "nats_core"
+      OTPKI_PUBSUB_NATS_CORE_SUBJECT_PREFIX: @@PUBSUB_SUBJECT_PREFIX@@
+      OTPKI_PUBSUB_NATS_CORE_QUEUE_PREFIX: @@PUBSUB_QUEUE_PREFIX@@
+      OTPKI_STATESTORE_ENABLED: "true"
+      OTPKI_STATESTORE_BACKENDS: "nats_jetstream"
+      OTPKI_STATESTORE_NATS_JETSTREAM_STREAM_NAME: "@@STATE_STREAM_PREFIX@@VS"
+      OTPKI_STATESTORE_NATS_JETSTREAM_SUBJECT_PREFIX: "state.@@TENANT_SLUG@@.vs"
+      OTPKI_AUTH_ENABLED: @@AUTH_ENABLED@@
+      OTPKI_AUTH_DEFAULT_PROVIDER_ISSUER_URL: @@ISSUER_URL@@
+      OTPKI_AUTH_DEFAULT_PROVIDER_REDIRECT_URL: @@VS_REDIRECT_URL@@
+      OTPKI_AUTH_DEFAULT_PROVIDER_POST_LOGOUT_URL: @@VS_POST_LOGOUT_URL@@
+      OTPKI_AUTH_DEFAULT_PROVIDER_CLIENT_ID: @@CLIENT_ID@@
+      OTPKI_AUTH_DEFAULT_PROVIDER_CLIENT_SECRET: @@CLIENT_SECRET@@
+      OTPKI_AUTH_CLIENT_CERTIFICATE_HEADER: @@CLIENT_CERT_HEADER@@
+      OTPKI_OTEL_COLLECTOR_ADDRESS: @@OTEL_COLLECTOR@@
+      OTPKI_OTEL_SERVICE_NAME: "@@OTEL_SERVICE_NAME_BASE@@-vs"
+    depends_on:
+      nats:
+        condition: service_healthy
+      @@TENANT_SLUG@@-is:
+        condition: service_started
+    labels:
+      - "traefik.enable=true"
+      # dedicated hostname: vs.<tenant-host> (no UI — API/protocol surface only)
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-http.rule=Host(`vs.@@HOST@@`)"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-http.entrypoints=web"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-http.service=@@TENANT_SLUG@@-vs"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-http.middlewares=@@TENANT_SLUG@@-vs-strip-clientcert"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs.rule=Host(`vs.@@HOST@@`)"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs.entrypoints=websecure"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs.tls.certresolver=@@CERT_RESOLVER@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs.tls.domains[0].main=@@HOST@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs.tls.domains[0].sans=@@SPLIT_SANS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs.tls.options=@@TLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs.service=@@TENANT_SLUG@@-vs"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs.middlewares=@@TENANT_SLUG@@-vs-strip-clientcert"
+@@IF_MTLS@@
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-mtls.rule=Host(`vs.@@HOST@@`)"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-mtls.entrypoints=webmtls"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-mtls.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-mtls.tls.certresolver=@@CERT_RESOLVER@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-mtls.tls.domains[0].main=@@HOST@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-mtls.tls.domains[0].sans=@@SPLIT_SANS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-mtls.tls.options=@@MTLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-mtls.service=@@TENANT_SLUG@@-vs"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-mtls.middlewares=@@TENANT_SLUG@@-vs-strip-clientcert,@@TENANT_SLUG@@-vs-pass-clientcert"
+@@END_IF_MTLS@@
+      # path prefix: <tenant-host>/vs -> strip -> VS
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix-http.rule=Host(`@@HOST@@`) && (Path(`/vs`) || PathPrefix(`/vs/`))"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix-http.entrypoints=web"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix-http.service=@@TENANT_SLUG@@-vs"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix-http.middlewares=@@TENANT_SLUG@@-vs-strip-prefix,@@TENANT_SLUG@@-vs-strip-clientcert,@@TENANT_SLUG@@-vs-forwarded-prefix"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix.rule=Host(`@@HOST@@`) && (Path(`/vs`) || PathPrefix(`/vs/`))"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix.entrypoints=websecure"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix.tls.certresolver=@@CERT_RESOLVER@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix.tls.domains[0].main=@@TLS_DOMAIN_MAIN@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix.tls.domains[0].sans=@@TLS_DOMAIN_SANS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix.tls.options=@@TLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix.service=@@TENANT_SLUG@@-vs"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix.middlewares=@@TENANT_SLUG@@-vs-strip-prefix,@@TENANT_SLUG@@-vs-strip-clientcert,@@TENANT_SLUG@@-vs-forwarded-prefix"
+@@IF_MTLS@@
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix-mtls.rule=Host(`@@HOST@@`) && (Path(`/vs`) || PathPrefix(`/vs/`))"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix-mtls.entrypoints=webmtls"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix-mtls.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix-mtls.tls.certresolver=@@CERT_RESOLVER@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix-mtls.tls.domains[0].main=@@TLS_DOMAIN_MAIN@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix-mtls.tls.domains[0].sans=@@TLS_DOMAIN_SANS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix-mtls.tls.options=@@MTLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix-mtls.service=@@TENANT_SLUG@@-vs"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-prefix-mtls.middlewares=@@TENANT_SLUG@@-vs-strip-prefix,@@TENANT_SLUG@@-vs-strip-clientcert,@@TENANT_SLUG@@-vs-pass-clientcert,@@TENANT_SLUG@@-vs-forwarded-prefix"
+@@END_IF_MTLS@@
+      # validation APIs + OCSP endpoints on the tenant host
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-api.rule=Host(`@@HOST@@`) && (PathPrefix(`/otpki.public.validation.`) || PathPrefix(`/v1/ocsp`) || PathPrefix(`/ocsp.v1.`))"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-api.entrypoints=websecure"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-api.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-api.tls.options=@@TLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-api.service=@@TENANT_SLUG@@-vs"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-api.middlewares=@@TENANT_SLUG@@-vs-strip-clientcert"
+@@IF_MTLS@@
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-api-mtls.rule=Host(`@@HOST@@`) && (PathPrefix(`/otpki.public.validation.`) || PathPrefix(`/v1/ocsp`) || PathPrefix(`/ocsp.v1.`))"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-api-mtls.entrypoints=webmtls"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-api-mtls.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-api-mtls.tls.options=@@MTLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-api-mtls.service=@@TENANT_SLUG@@-vs"
+      - "traefik.http.routers.@@TENANT_SLUG@@-vs-api-mtls.middlewares=@@TENANT_SLUG@@-vs-strip-clientcert,@@TENANT_SLUG@@-vs-pass-clientcert"
+@@END_IF_MTLS@@
+      # shared service + middlewares
+      - "traefik.http.services.@@TENANT_SLUG@@-vs.loadbalancer.server.port=15580"
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-vs-strip-prefix.stripprefix.prefixes=/vs"
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-vs-strip-clientcert.headers.customrequestheaders.X-Forwarded-Tls-Client-Cert="
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-vs-strip-clientcert.headers.customrequestheaders.X-Forwarded-Tls-Client-Cert-Info="
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-vs-strip-clientcert.headers.customrequestheaders.X-Forwarded-Prefix="
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-vs-forwarded-prefix.headers.customrequestheaders.X-Forwarded-Prefix=/vs"
+@@IF_MTLS@@
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-vs-pass-clientcert.passtlsclientcert.pem=true"
+@@END_IF_MTLS@@

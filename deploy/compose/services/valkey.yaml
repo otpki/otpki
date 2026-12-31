@@ -1,0 +1,51 @@
+services:
+  valkey:
+    profiles:
+      - valkey
+      - dev
+    container_name: valkey
+    hostname: valkey
+    restart: always
+    image: ${VALKEY_IMAGE}
+    ports:
+      - "${VALKEY_PORT}:6379"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    command: >
+      valkey-server
+      --appendonly no
+      --save ""
+      --maxmemory 2gb
+      --maxmemory-policy allkeys-lru
+      --lazyfree-lazy-eviction yes
+      --lazyfree-lazy-expire yes
+      --lazyfree-lazy-user-del yes
+      --activedefrag no
+      --io-threads 4
+      --hz 10
+      --dynamic-hz yes
+    environment:
+      VALKEY_REPLICATION_MODE: master
+    healthcheck:
+      test: ["CMD", "valkey-cli", "-h", "127.0.0.1", "-p", "6379", "ping"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+      start_period: 2s
+
+  valkey-exporter:
+    profiles:
+      - valkey
+      - dev
+    container_name: valkey-exporter
+    hostname: valkey-exporter
+    restart: always
+    image: ${VALKEY_EXPORTER_IMAGE}
+    depends_on:
+      valkey:
+        condition: service_healthy
+    environment:
+      REDIS_ADDR: redis://valkey:6379
+      REDIS_EXPORTER_INCL_SYSTEM_METRICS: "true"

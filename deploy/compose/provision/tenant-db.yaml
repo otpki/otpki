@@ -1,0 +1,28 @@
+# Idempotent tenant database provisioning. In tenant mode this service exits quickly
+# when TENANTS is empty or TENANT_DB_PROVISION_ENABLED=false.
+services:
+  tenant-db-provisioner:
+    profiles:
+      - tenant-db-provisioner
+      - prod
+      - tenants
+      - prod-split
+    image: ${POSTGRES_IMAGE}
+    container_name: tenant-db-provisioner
+    hostname: tenant-db-provisioner
+    restart: "no"
+    env_file:
+      - ./.env
+    environment:
+      PGHOST: ${POSTGRES_ADMIN_HOST}
+      PGPORT: ${POSTGRES_ADMIN_PORT}
+      PGDATABASE: ${POSTGRES_ADMIN_DB}
+      PGUSER: ${POSTGRES_ADMIN_USER}
+      PGPASSWORD: ${POSTGRES_ADMIN_PASSWORD}
+    tmpfs:
+      - /var/lib/postgresql # prevent postgres from creating anon volume
+    volumes:
+      - ./provision/provision-tenants.sh:/usr/local/bin/provision-tenants.sh:ro
+    entrypoint:
+      - /bin/sh
+      - /usr/local/bin/provision-tenants.sh

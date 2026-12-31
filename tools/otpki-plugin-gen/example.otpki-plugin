@@ -1,0 +1,16 @@
+version: 1
+name: acme
+
+go:
+  import: ./backend
+  function: Register
+
+frontend:
+  entry: ./frontend/src/lib/plugin.ts
+  function: register
+  routes: ./frontend/src/routes
+  lib: ./frontend/src/lib
+
+proto:
+  directory: ./proto
+  template: buf.gen.yaml

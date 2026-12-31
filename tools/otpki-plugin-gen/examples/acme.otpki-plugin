@@ -1,0 +1,8 @@
+name: acme
+
+go:
+  import: ./backend
+
+frontend: {}
+
+proto: {}

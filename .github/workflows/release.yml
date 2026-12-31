@@ -1,0 +1,71 @@
+name: Release
+
+permissions:
+  contents: read
+
+on:
+  push:
+    # Release tags publish latest + the tag name automatically.
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Optional extra Docker tag (example: v1.0.0)"
+        required: false
+        type: string
+
+concurrency:
+  group: docker-build-ultra-cache
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    # id-token: cosign keyless signing; packages: GHCR mirror on otpki.
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+      checks: write
+    uses: otpki/.github/.github/workflows/reusable-docker-publish.yml@v1
+    with:
+      # Both registry vars are org-wide; pick by repo identity since the same
+      # file runs in otpki-ee (private registry) and otpki (public registry).
+      registry_url: ${{ github.repository == 'otpki/otpki' && vars.REGISTRY_URL_PUBLIC || vars.REGISTRY_URL }}
+      image_prefix: otpki
+      app: core
+      image_name: otpki
+      target: ""
+      extra_tag: ${{ github.event.inputs.tag_name || '' }}
+      provenance: true
+      # Images mirror to ghcr.io only on the public repo; the private repo's do not.
+      ghcr-mirror: ${{ github.repository == 'otpki/otpki' }}
+      runner: BIGBOY
+      runner-amd64: BIGBOY
+      runner-arm64: BIGBOY-ARM64
+      cache_from: |
+        type=gha,scope=otpki-docker-shared
+        type=gha,scope=otpki-docker-all
+      cache_to: |
+        type=gha,mode=max,scope=otpki-docker-shared
+        type=gha,mode=max,scope=otpki-docker-all
+    secrets:
+      REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+      REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+
+  release:
+    # Tag pushes cut a GitHub release once the images publish; manual
+    # dispatches only rebuild Docker images.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Cut release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "${TAG}" --repo "${{ github.repository }}" \
+            --title "OTPKI ${TAG}" --generate-notes || \
+          gh release edit "${TAG}" --repo "${{ github.repository }}" --generate-notes

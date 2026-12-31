@@ -1,0 +1,242 @@
+name: Check
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# cancel previous runs on the same PR, but wait for main builds to finish
+concurrency:
+  group: check-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+
+jobs:
+  format:
+    name: Format
+    runs-on: BIGBOY
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup CI
+        uses: otpki/.github/.github/actions/setup-ci@v1
+        with:
+          cache-npm: 'true'
+          tools-command: just tools-aqua golangci-lint buf node
+
+      - name: Check formatting
+        run: just format
+
+      - name: Check for formatting changes
+        run: |
+          git diff --exit-code
+          test -z "$(git status --porcelain)"
+
+  lint:
+    name: Lint
+    needs: generate
+    runs-on: BIGBOY
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup CI
+        uses: otpki/.github/.github/actions/setup-ci@v1
+        with:
+          init-submodules: 'true'
+          cache-npm: 'true'
+          tools-command: just tools-aqua golangci-lint buf node
+
+      - name: Download generated sources
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: generated-sources
+          path: .
+
+      - name: Run linters
+        run: just lint
+
+  vulncheck:
+    name: Vulnerability scan (advisory)
+    needs: generate
+    continue-on-error: true
+    runs-on: BIGBOY
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup CI
+        uses: otpki/.github/.github/actions/setup-ci@v1
+        with:
+          init-submodules: 'true'
+          tools-command: just tools-aqua govulncheck
+
+      - name: Download generated sources
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: generated-sources
+          path: .
+
+      - name: Check vulnerabilities
+        run: just vulncheck
+
+  generate:
+    name: Generate
+    runs-on: BIGBOY
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup CI
+        uses: otpki/.github/.github/actions/setup-ci@v1
+        with:
+          init-submodules: 'true'
+          tools-command: just tools-gen mockgen
+
+      - name: Regenerate sources
+        run: |
+          just clean
+          just update
+          just gen
+          go mod tidy
+
+      - name: Check generated files and modules
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "Tracked or generated files changed:"
+            git status --porcelain
+            git diff --stat
+            exit 1
+          fi
+
+      - name: Upload generated sources
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: generated-sources
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            gen/
+            internal/database/db/
+            **/mocks/
+            **/authmap.gen.go
+            **/authwrap.gen.go
+            **/cachewrap.gen.go
+            **/version.gen.go
+            plugins/**/gen/
+            plugins/**/frontend/src/lib/gen/
+            ui/otpki/src/lib/gen/
+            ui/otpki/src/routes/(plugins)/
+
+
+
+  build:
+    name: Build
+    needs: generate
+    runs-on: BIGBOY
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup CI
+        uses: otpki/.github/.github/actions/setup-ci@v1
+        with:
+          init-submodules: 'true'
+          cache-npm: 'true'
+          tools-command: just tools-aqua node
+
+      - name: Download generated sources
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: generated-sources
+          path: .
+
+      - name: Build backend and frontend
+        run: |
+          just tools-versiongen
+          just build
+          just build-ui
+
+      - name: Upload build outputs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-outputs
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            bin/otpki
+            internal/container/ui/
+
+
+  test-short:
+    name: Test (short)
+    needs: generate
+    runs-on: BIGBOY
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup CI
+        uses: otpki/.github/.github/actions/setup-ci@v1
+        with: &setup-ci-test
+          init-submodules: 'true'
+          tools-command: just tools-test
+
+      - name: Download generated sources
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: generated-sources
+          path: .
+
+      - name: Run short tests
+        run: just test
+
+      - name: Cleanup Docker
+        if: always()
+        run: just down
+
+  test-all:
+    name: Test (all, non-blocking)
+    needs: generate
+    runs-on: BIGBOY
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup CI
+        uses: otpki/.github/.github/actions/setup-ci@v1
+        with: *setup-ci-test
+
+      - name: Download generated sources
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: generated-sources
+          path: .
+
+      - name: Run all tests
+        run: just test-all
+
+      - name: Cleanup Docker
+        if: always()
+        run: just down

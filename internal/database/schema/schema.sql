@@ -1,0 +1,10 @@
+-- atlas:import tenancy
+-- atlas:import functions.sql
+-- atlas:import app
+-- atlas:import auth
+-- atlas:import envcrypto
+-- atlas:import acme
+-- atlas:import msae
+-- atlas:import ocsp
+-- atlas:import brski
+-- atlas:import tenant_rls.sql

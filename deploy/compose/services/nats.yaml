@@ -1,0 +1,40 @@
+services:
+  nats:
+    profiles:
+      - nats
+      - dev
+      - ci
+      - prod-split
+    container_name: nats
+    hostname: nats
+    restart: always
+    image: ${NATS_IMAGE}
+    ports:
+      - "${NATS_PORT}:4222"
+      - "${NATS_MONITOR_PORT}:8222"
+    configs:
+      - source: nats-limits
+        target: /etc/nats/otpki.conf
+    command:
+      - nats-server
+      - -c
+      - /etc/nats/otpki.conf
+      - -js
+      - -m
+      - "8222"
+      - --server_name
+      - nats
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://127.0.0.1:8222/healthz || exit 1"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+      start_period: 2s
+
+
+configs:
+  nats-limits:
+    content: |
+      # certain internal RPCs can get large, so we allow that here
+      max_payload: ${NATS_MAX_PAYLOAD:-67108864}
+      max_pending: ${NATS_MAX_PENDING:-134217728}

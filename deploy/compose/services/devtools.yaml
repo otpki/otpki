@@ -1,0 +1,51 @@
+services:
+  azure-key-vault:
+    profiles:
+      - azurekv
+      - dev
+    restart: unless-stopped
+    image: ${AZURE_KEY_VAULT_IMAGE:-nagyesta/lowkey-vault:7.3.127-ubi10-minimal}
+    environment:
+      LOWKEY_VAULT_ALIASES: "localhost=localhost:${AZURE_KEY_VAULT_PORT:-18443},localhost=127.0.0.1:${AZURE_KEY_VAULT_PORT:-18443},localhost=azure-key-vault:8443"
+    ports:
+      - "127.0.0.1:${AZURE_KEY_VAULT_PORT:-18443}:8443"
+      - "127.0.0.1:${AZURE_KEY_VAULT_IDENTITY_PORT:-18080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fk", "-H", "Authorization: Bearer healthcheck", "https://localhost:8443/ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  dekaf:
+    profiles:
+      - dekaf
+      - dev
+    container_name: dekaf
+    hostname: dekaf
+    restart: always
+    image: ${DEKAF_IMAGE}
+    ports:
+      - "${DEKAF_PORT}:8090"
+    environment:
+      DEKAF_PULSAR_WEB_URL: "http://pulsar:8080"
+      DEKAF_PULSAR_BROKER_URL: "pulsar://pulsar:6650"
+    healthcheck:
+      test: [CMD, curl, -fsS, --max-time, "3", http://127.0.0.1:8090/]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  asynqmon:
+    profiles:
+      - asynqmon
+      - dev
+    container_name: asynqmon
+    hostname: asynqmon
+    restart: always
+    image: ${ASYNQMON_IMAGE}
+    platform: linux/amd64
+    ports:
+      - "${ASYNQMON_PORT}:8080"
+    environment:
+      REDIS_ADDR: valkey:6379

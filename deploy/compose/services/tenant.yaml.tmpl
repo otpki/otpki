@@ -1,0 +1,124 @@
+  # Tenant @@TENANT_SLUG@@
+  @@GENERATE_SERVICE@@:
+    profiles: @@PROFILES@@
+    container_name: "@@GENERATE_SERVICE@@"
+    hostname: "@@GENERATE_SERVICE@@"
+    image: @@IMAGE@@
+    restart: "no"
+    user: "0:0" # need root to write to migration dir
+    volumes:
+      - @@MIGRATIONS_VOLUME@@:/app/migrations
+    environment:
+      OTPKI_MIGRATIONS_EXPORT: true
+      OTPKI_MIGRATIONS_DIR: /app/migrations
+
+  @@ATLAS_SERVICE@@:
+    profiles: @@PROFILES@@
+    container_name: "@@ATLAS_SERVICE@@"
+    hostname: "@@ATLAS_SERVICE@@"
+    image: arigaio/atlas:latest-alpine
+    restart: "no"
+    environment:
+      ATLAS_DB_URL: @@DATABASE_URL@@
+      ATLAS_WAIT_TIMEOUT: @@ATLAS_TIMEOUT@@
+    depends_on:
+      tenant-db-provisioner:
+        condition: service_completed_successfully
+      @@GENERATE_SERVICE@@:
+        condition: service_completed_successfully
+    volumes:
+      - @@MIGRATIONS_VOLUME@@:/migrations:ro
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        set -eu
+        echo "Waiting for database..."
+        wait_timeout="$${ATLAS_WAIT_TIMEOUT:-120}"
+        deadline=$$(($$(date +%s) + wait_timeout))
+        until atlas schema inspect --url "$$ATLAS_DB_URL" >/dev/null 2>&1; do
+          if [ "$$(date +%s)" -ge "$$deadline" ]; then
+            echo "Timed out waiting for database after $${wait_timeout}s" >&2
+            exit 1
+          fi
+          sleep 2
+        done
+        echo "Waiting for generated migrations..."
+        test -d /migrations
+        found_any=false
+        for dir in /migrations/*; do
+          if [ -d "$$dir" ]; then
+            found_any=true
+            schema="$$(basename "$$dir")"
+            if ! find "$$dir" -mindepth 1 -maxdepth 1 -type f | grep -q .; then
+              echo "Skipping empty migration dir: $$schema"
+              continue
+            fi
+            case "$$ATLAS_DB_URL" in
+              *\?*) url="$${ATLAS_DB_URL}&search_path=$$schema" ;;
+              *) url="$${ATLAS_DB_URL}?search_path=$$schema" ;;
+            esac
+            echo "Applying migrations in $$dir using schema $$schema"
+            atlas migrate apply --dir "file://$$dir" --url "$$url" --revisions-schema "$$schema"
+          fi
+        done
+        if [ "$$found_any" = false ]; then
+          echo "No migration directories found, nothing to apply."
+        fi
+
+  @@APP_SERVICE@@:
+    profiles: @@PROFILES@@
+    container_name: "@@TENANT_SLUG@@"
+    hostname: "@@TENANT_SLUG@@"
+    restart: always
+    image: @@IMAGE@@
+    expose:
+      - "15580"
+    depends_on:
+      @@ATLAS_SERVICE@@:
+        condition: service_completed_successfully
+    env_file:
+      - ./.env
+    environment:
+      OTPKI_OUTBOUND_TLS_VERIFY: ${OTPKI_OUTBOUND_TLS_VERIFY:-false}
+      OTPKI_OUTBOUND_TLS_CA: ${OTPKI_OUTBOUND_TLS_CA:-}
+      OTPKI_BACKENDS_POSTGRES_URL: @@DATABASE_URL@@
+      OTPKI_AUTH_ENABLED: @@AUTH_ENABLED@@
+      OTPKI_AUTH_DEFAULT_PROVIDER_ISSUER_URL: @@ISSUER_URL@@
+      OTPKI_AUTH_DEFAULT_PROVIDER_REDIRECT_URL: @@REDIRECT_URL@@
+      OTPKI_AUTH_DEFAULT_PROVIDER_POST_LOGOUT_URL: @@POST_LOGOUT_URL@@
+      OTPKI_AUTH_DEFAULT_PROVIDER_CLIENT_ID: @@CLIENT_ID@@
+      OTPKI_AUTH_DEFAULT_PROVIDER_CLIENT_SECRET: @@CLIENT_SECRET@@
+      OTPKI_AUTH_CLIENT_CERTIFICATE_HEADER: @@CLIENT_CERT_HEADER@@
+      OTPKI_OTEL_COLLECTOR_ADDRESS: @@OTEL_COLLECTOR@@
+      OTPKI_OTEL_SERVICE_NAME: @@OTEL_SERVICE_NAME@@
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-http.rule=Host(`@@HOST@@`)"
+      - "traefik.http.routers.@@TENANT_SLUG@@-http.entrypoints=web"
+      - "traefik.http.routers.@@TENANT_SLUG@@-http.service=@@TENANT_SLUG@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-http.middlewares=@@TENANT_SLUG@@-strip-clientcert"
+      - "traefik.http.routers.@@TENANT_SLUG@@.rule=Host(`@@HOST@@`)"
+      - "traefik.http.routers.@@TENANT_SLUG@@.entrypoints=websecure"
+      - "traefik.http.routers.@@TENANT_SLUG@@.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@.tls.certresolver=@@CERT_RESOLVER@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@.tls.domains[0].main=@@TLS_DOMAIN_MAIN@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@.tls.domains[0].sans=@@TLS_DOMAIN_SANS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@.tls.options=@@TLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@.service=@@TENANT_SLUG@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@.middlewares=@@TENANT_SLUG@@-strip-clientcert"
+      - "traefik.http.services.@@TENANT_SLUG@@.loadbalancer.server.port=15580"
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-strip-clientcert.headers.customrequestheaders.X-Forwarded-Tls-Client-Cert="
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-strip-clientcert.headers.customrequestheaders.X-Forwarded-Tls-Client-Cert-Info="
+@@IF_MTLS@@
+      - "traefik.http.routers.@@TENANT_SLUG@@-mtls.rule=Host(`@@HOST@@`)"
+      - "traefik.http.routers.@@TENANT_SLUG@@-mtls.entrypoints=webmtls"
+      - "traefik.http.routers.@@TENANT_SLUG@@-mtls.tls=true"
+      - "traefik.http.routers.@@TENANT_SLUG@@-mtls.tls.certresolver=@@CERT_RESOLVER@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-mtls.tls.domains[0].main=@@TLS_DOMAIN_MAIN@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-mtls.tls.domains[0].sans=@@TLS_DOMAIN_SANS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-mtls.tls.options=@@MTLS_OPTIONS@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-mtls.service=@@TENANT_SLUG@@"
+      - "traefik.http.routers.@@TENANT_SLUG@@-mtls.middlewares=@@TENANT_SLUG@@-strip-clientcert,@@TENANT_SLUG@@-pass-clientcert"
+      - "traefik.http.middlewares.@@TENANT_SLUG@@-pass-clientcert.passtlsclientcert.pem=true"
+@@END_IF_MTLS@@

@@ -1,0 +1,15 @@
+tls:
+  stores:
+    default:
+      defaultCertificate:
+        certFile: /etc/traefik/certs/tls.crt
+        keyFile: /etc/traefik/certs/tls.key
+
+  options:
+    app-default:
+      clientAuth:
+        clientAuthType: NoClientCert
+
+    app-mtls-clientcert:
+      clientAuth:
+        clientAuthType: RequestClientCert

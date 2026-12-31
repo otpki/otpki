@@ -1,0 +1,6 @@
+**/certs/*
+**/letsencrypt/*
+**/services/tenants.generated.yaml
+**/services/single-tenant-split.yaml
+!**/certs/.gitkeep
+!**/letsencrypt/.gitkeep

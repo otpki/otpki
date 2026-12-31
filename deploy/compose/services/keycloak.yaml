@@ -1,0 +1,97 @@
+services:
+  keycloak:
+    profiles:
+      - keycloak
+      - dev
+      - ci
+      - prod
+      - tenants
+      - prod-split
+    container_name: keycloak
+    hostname: keycloak
+    restart: always
+    image: ${KEYCLOAK_IMAGE}
+    ports:
+      - "${KEYCLOAK_PORT}:8080"
+    configs:
+      - source: keycloak-realm
+        target: /opt/keycloak/data/import/realm.json
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: start --import-realm --optimized
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_BOOTSTRAP_ADMIN_USERNAME}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD}
+      # Realm import placeholders
+      KEYCLOAK_OTPKI_SERVICE_CLIENT_SECRET: ${KEYCLOAK_OTPKI_SERVICE_CLIENT_SECRET}
+      KEYCLOAK_SEED_ADMIN_USERNAME: ${KEYCLOAK_SEED_ADMIN_USERNAME}
+      KEYCLOAK_SEED_ADMIN_EMAIL: ${KEYCLOAK_SEED_ADMIN_EMAIL}
+      KEYCLOAK_SEED_ADMIN_PASSWORD: ${KEYCLOAK_SEED_ADMIN_PASSWORD}
+      KEYCLOAK_SEED_ADMIN_FIRST_NAME: ${KEYCLOAK_SEED_ADMIN_FIRST_NAME}
+      KEYCLOAK_SEED_ADMIN_LAST_NAME: ${KEYCLOAK_SEED_ADMIN_LAST_NAME}
+      # DB
+      KC_DB: postgres # this is a driver, not a logical DB
+      KC_DB_URL: ${KC_DB_URL}
+      KC_DB_SCHEMA: ${KC_DB_SCHEMA}
+      KC_DB_USERNAME: ${POSTGRES_USER}
+      KC_DB_PASSWORD: ${POSTGRES_PASSWORD}
+      # Size the JVM for an 8-core / 32 GB CI runner without starving Postgres.
+      JAVA_OPTS_KC_HEAP: "-Xms512m -Xmx2g"
+      JAVA_OPTS_APPEND: "-XX:ActiveProcessorCount=8 -XX:+UseG1GC -XX:+ParallelRefProcEnabled"
+      # HTTP
+      KC_PROXY_HEADERS: ${KC_PROXY_HEADERS}
+      KC_HOSTNAME: https://${SHARED_SERVICE_DOMAIN}${TRAEFIK_KEYCLOAK_PATH_PREFIX}
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HTTP_RELATIVE_PATH: ${TRAEFIK_KEYCLOAK_PATH_PREFIX}
+      KC_HOSTNAME_STRICT: ${KC_HOSTNAME_STRICT}
+      KC_HTTP_ENABLED: true
+      # METRICS
+      KC_METRICS_ENABLED: true
+      KC_HEALTH_ENABLED: true
+      KC_HTTP_METRICS_HISTOGRAMS_ENABLED: true
+      KC_CACHE_METRICS_HISTOGRAMS_ENABLED: true
+      KC_EVENT_METRICS_USER_ENABLED: true
+      KC_TELEMETRY_ENDPOINT: ${LGTM_OTLP_GRPC_ENDPOINT}
+      KC_TELEMETRY_PROTOCOL: grpc
+      KC_TELEMETRY_SERVICE_NAME: keycloak
+      # TRACING
+      KC_TRACING_ENABLED: true
+      KC_TRACING_ENDPOINT: ${LGTM_OTLP_GRPC_ENDPOINT}
+      KC_TRACING_PROTOCOL: grpc
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -ec
+        - |-
+          exec 3<>/dev/tcp/127.0.0.1/9000
+          printf 'HEAD %s/health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' "$${KC_HTTP_MANAGEMENT_RELATIVE_PATH%/}" >&3
+          read -r status <&3
+          [[ "$$status" == *" 200 "* ]]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.keycloak-http.rule=Host(`${SHARED_SERVICE_DOMAIN}`) && PathPrefix(`${TRAEFIK_KEYCLOAK_PATH_PREFIX}`)"
+      - "traefik.http.routers.keycloak-http.entrypoints=web"
+      - "traefik.http.routers.keycloak-http.service=keycloak"
+      - "traefik.http.routers.keycloak-http.middlewares=keycloak-forward-headers"
+      - "traefik.http.routers.keycloak.rule=Host(`${SHARED_SERVICE_DOMAIN}`) && PathPrefix(`${TRAEFIK_KEYCLOAK_PATH_PREFIX}`)"
+      - "traefik.http.routers.keycloak.entrypoints=websecure"
+      - "traefik.http.routers.keycloak.tls=true"
+      - "traefik.http.routers.keycloak.tls.certresolver=${TRAEFIK_CERTRESOLVER:-}"
+      - "traefik.http.routers.keycloak.tls.domains[0].main=${TRAEFIK_TLS_DOMAIN_MAIN}"
+      - "traefik.http.routers.keycloak.tls.domains[0].sans=${TRAEFIK_TLS_DOMAIN_SANS}"
+      - "traefik.http.routers.keycloak.tls.options=app-default@file"
+      - "traefik.http.routers.keycloak.service=keycloak"
+      - "traefik.http.routers.keycloak.middlewares=keycloak-forward-headers"
+      - "traefik.http.services.keycloak.loadbalancer.server.port=8080"
+      - "traefik.http.middlewares.keycloak-forward-headers.headers.customrequestheaders.Client-Cert="
+      - "traefik.http.middlewares.keycloak-forward-headers.headers.customrequestheaders.Client-Cert-Chain="
+      - "traefik.http.middlewares.keycloak-forward-headers.headers.customrequestheaders.X-Forwarded-Proto=https"
+      - "traefik.http.middlewares.keycloak-forward-headers.headers.customrequestheaders.X-Forwarded-Host=${SHARED_SERVICE_DOMAIN}"
+      - "traefik.http.middlewares.keycloak-forward-headers.headers.customrequestheaders.X-Forwarded-Port=${TRAEFIK_HTTPS_PORT}"
+      - "traefik.http.middlewares.keycloak-forward-headers.headers.customrequestheaders.X-Forwarded-Path=${TRAEFIK_KEYCLOAK_PATH_PREFIX}/"

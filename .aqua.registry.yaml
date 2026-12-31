@@ -1,0 +1,69 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/aquaproj/aqua/main/json-schema/registry.json
+
+packages:
+  - type: go_install
+    name: otpki/buildctl
+    path: github.com/otpki/otpki-pkg/tools/docker/buildctl
+
+  # npm that supports musl if needed (used for docker builds)
+  - type: http
+    name: otpki/node
+    url: https://nodejs.org/dist/{{.Version}}/node-{{.Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
+    format: tar.xz
+
+    replacements:
+      darwin: darwin
+      linux: linux
+      amd64: x64
+      arm64: arm64
+
+    files:
+      - name: node
+        src: node-{{.Version}}-{{.OS}}-{{.Arch}}/bin/node
+
+      - name: npm
+        src: node-{{.Version}}-{{.OS}}-{{.Arch}}/bin/npm
+
+      - name: npx
+        src: node-{{.Version}}-{{.OS}}-{{.Arch}}/bin/npx
+
+
+    overrides:
+      # Keep glibc first for compatibility with Aqua versions older than 2.58.
+      - goos: linux
+        variants:
+          - key: libc
+            value: glibc
+
+      - goos: linux
+        goarch: amd64
+        variants:
+          - key: libc
+            value: musl
+        url: https://unofficial-builds.nodejs.org/download/release/{{.Version}}/node-{{.Version}}-linux-x64-musl.tar.xz
+        files:
+          - name: node
+            src: node-{{.Version}}-linux-x64-musl/bin/node
+          - name: npm
+            src: node-{{.Version}}-linux-x64-musl/bin/npm
+          - name: npx
+            src: node-{{.Version}}-linux-x64-musl/bin/npx
+
+      - goos: linux
+        goarch: arm64
+        variants:
+          - key: libc
+            value: musl
+        url: https://unofficial-builds.nodejs.org/download/release/{{.Version}}/node-{{.Version}}-linux-arm64-musl.tar.xz
+        files:
+          - name: node
+            src: node-{{.Version}}-linux-arm64-musl/bin/node
+          - name: npm
+            src: node-{{.Version}}-linux-arm64-musl/bin/npm
+          - name: npx
+            src: node-{{.Version}}-linux-arm64-musl/bin/npx
+
+    supported_envs:
+      - darwin
+      - linux/amd64
+      - linux/arm64

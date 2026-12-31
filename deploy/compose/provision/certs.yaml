@@ -1,0 +1,35 @@
+# Creates a fallback certificate when none is provided. Existing tls.crt and
+# tls.key files are preserved so deployments can supply their own certificate.
+services:
+  cert-bootstrap:
+    profiles:
+      - certs
+      - traefik
+      - dev
+      - prod
+      - tenants
+      - prod-split
+    image: alpine/openssl:latest
+    container_name: cert-bootstrap
+    restart: "no"
+    volumes:
+      - ${TRAEFIK_CERTS_DIR}:/certs
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ -s /certs/tls.key ] && [ -s /certs/tls.crt ]; then
+          echo "Certificate files already exist; leaving them in place."
+          exit 0
+        fi
+        if [ -e /certs/tls.key ] || [ -e /certs/tls.crt ]; then
+          echo "Both tls.crt and tls.key must be provided together." >&2
+          exit 1
+        fi
+        echo "Creating fallback certificate."
+        openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes \
+          -keyout /certs/tls.key -out /certs/tls.crt \
+          -subj "/CN=${TRAEFIK_TLS_DOMAIN_MAIN}" \
+          -addext "subjectAltName=DNS:${TRAEFIK_TLS_DOMAIN_MAIN},DNS:${TRAEFIK_TLS_DOMAIN_SANS}"
+        chmod 600 /certs/tls.key
+        chmod 644 /certs/tls.crt
